@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: ga3-invoice-agent
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    disk:
+      name: ga3-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: A2A_BASE_URL
+        sync: false
+      - key: AI_BASE_URL
+        sync: false
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_MODEL
+        sync: false
+      - key: DB_PATH
+        value: /var/data/ga3.sqlite3

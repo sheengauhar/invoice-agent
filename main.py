@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 import uuid
+import logging, traceback
 from datetime import datetime, timezone
 from typing import Any
 
@@ -189,7 +190,11 @@ async def message_send(
                 time.sleep(0.1)
 
             try:
-                proposals = propose_batch(packages, str(batch.get("policyRevision", "")), DB_PATH)
+                try:
+                    proposals = propose_batch(packages, str(batch.get("policyRevision", "")), DB_PATH)
+                except Exception:
+                    logging.error("propose_batch failed:\n%s", traceback.format_exc())
+                    raise
                 if len(proposals) != len(packages):
                     raise HTTPException(status_code=502, detail="Decision count mismatch")
                 package_ids = [p.get("packageId") for p in proposals]

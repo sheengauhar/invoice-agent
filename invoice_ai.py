@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+import urllib.error
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -13,9 +14,10 @@ from storage import Store
 AI_BASE_URL = os.getenv("AI_BASE_URL", "").rstrip("/")
 AI_API_KEY = os.getenv("AI_API_KEY", "")
 AI_MODEL = os.getenv("AI_MODEL", "")
+AI_MODEL_FALLBACK = os.getenv("AI_MODEL_FALLBACK", "")
 
 ACTIONS = {"settle_invoice", "request_approval", "hold_invoice", "reject_duplicate", "open_exception"}
-CHUNK = 3
+CHUNK = 6
 REF_RE = re.compile(r"\[[^\[\]\n]{1,120}\]")
 
 PROMPT_VERSION = "v2"
@@ -60,15 +62,15 @@ def debug_write(db_path, name, text):
         pass
 
 
-def call_model(packages, policy_revision, timeout=30, hints=None):
-    if not AI_BASE_URL or not AI_MODEL:
+def call_model(packages, policy_revision, timeout=30, hints=None, model=None):
+    if not AI_BASE_URL or not (model or AI_MODEL):
         raise RuntimeError("AI is not configured. Set AI_BASE_URL, AI_MODEL and optionally AI_API_KEY.")
     url = AI_BASE_URL if AI_BASE_URL.endswith("/chat/completions") else AI_BASE_URL + "/chat/completions"
     payload = {"policyRevision": policy_revision, "packages": packages}
     if hints:
         payload["previousAttemptProblems"] = hints
     body = {
-        "model": AI_MODEL,
+        "model": model or AI_MODEL,
         "reasoning_effort": "medium",
         "response_format": {"type": "json_object"},
         "messages": [
@@ -79,9 +81,33 @@ def call_model(packages, policy_revision, timeout=30, hints=None):
     headers = {"Content-Type": "application/json"}
     if AI_API_KEY:
         headers["Authorization"] = "Bearer " + AI_API_KEY
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        response = json.loads(resp.read().decode())
+    data = json.dumps(body).encode()
+    end = time.monotonic() + timeout
+    response = None
+    last_exc = None
+    for attempt in range(3):
+        remaining = end - time.monotonic()
+        if remaining < 4:
+            break
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
+                response = json.loads(resp.read().decode())
+            break
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "ignore")[:300]
+            except Exception:
+                pass
+            logging.error("model HTTP %s (attempt %d, model %s): %s", e.code, attempt + 1, body["model"], detail)
+            last_exc = e
+            if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(max(0, min(2.0 * (attempt + 1), end - time.monotonic() - 4)))
+                continue
+            raise
+    if response is None:
+        raise last_exc or TimeoutError("model call ran out of time")
     content = response["choices"][0]["message"]["content"].strip()
     if content.startswith("```"):
         content = content.strip("`")
@@ -227,13 +253,20 @@ def fallback_proposal(package, candidate):
     }
 
 
-def _decide_chunk(chunk, policy_revision, store, timeout, hints=None, bad_log=None):
+def _decide_chunk(chunk, policy_revision, store, timeout, hints=None):
+    import traceback
     try:
         items = call_model(chunk, policy_revision, timeout=timeout, hints=hints)
     except Exception:
-        import traceback
         logging.error("chunk failed:\n%s", traceback.format_exc())
-        return {}, {}
+        if not AI_MODEL_FALLBACK:
+            return {}, {}
+        try:
+            items = call_model(chunk, policy_revision, timeout=max(6, min(timeout, 14)), hints=hints,
+                               model=AI_MODEL_FALLBACK)
+        except Exception:
+            logging.error("fallback model failed:\n%s", traceback.format_exc())
+            return {}, {}
     by_id = {p.get("packageId"): p for p in items if isinstance(p, dict)}
     out, bad = {}, {}
     for package in chunk:

@@ -3,8 +3,10 @@ import json
 import os
 import urllib.request
 import uuid
+import time
 
 from storage import Store
+from concurrent.futures import ThreadPoolExecutor
 
 AI_BASE_URL = os.getenv("AI_BASE_URL", "").rstrip("/")
 AI_API_KEY = os.getenv("AI_API_KEY", "")
@@ -29,12 +31,13 @@ def canonical(value):
 def key_for(package, policy_revision):
     return hashlib.sha256((policy_revision + "\n" + canonical(package)).encode()).hexdigest()
 
-def call_model(packages, policy_revision):
+def call_model(packages, policy_revision, timeout=30):
     if not AI_BASE_URL or not AI_MODEL:
         raise RuntimeError("AI is not configured. Set AI_BASE_URL, AI_MODEL and optionally AI_API_KEY.")
     url = AI_BASE_URL if AI_BASE_URL.endswith("/chat/completions") else AI_BASE_URL + "/chat/completions"
     body = {
         "model": AI_MODEL,
+        "reasoning_effort": "low",
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -45,7 +48,7 @@ def call_model(packages, policy_revision):
     if AI_API_KEY:
         headers["Authorization"] = "Bearer " + AI_API_KEY
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=25) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         response = json.loads(resp.read().decode())
     content = response["choices"][0]["message"]["content"]
     result = json.loads(content)
@@ -104,53 +107,60 @@ def normalize(c):
         c["rationale"] = r[:1500]
     return c
 
+CHUNK = 3
+
+def _decide_chunk(chunk, policy_revision, store, timeout):
+    try:
+        items = call_model(chunk, policy_revision, timeout=timeout)
+    except Exception:
+        import logging, traceback
+        logging.error("chunk failed:\n%s", traceback.format_exc())
+        return {}
+    by_id = {p.get("packageId"): p for p in items if isinstance(p, dict)}
+    out = {}
+    for package in chunk:
+        cand = normalize(by_id.get(package.get("packageId")))
+        if valid(cand, package):
+            stable = dict(cand)
+            stable.pop("actionId", None)
+            store.put_cached_decision(key_for(package, policy_revision), stable)
+            out[package["packageId"]] = stable
+    return out
+
+
 def propose_batch(packages, policy_revision, db_path):
-    import time
     started = time.monotonic()
+    deadline = started + 40
     store = Store(db_path)
-    proposals = []
+    decided = {}   # packageId -> stable decision
     missing = []
     for package in packages:
         cached = store.get_cached_decision(key_for(package, policy_revision))
         if cached and valid(cached, package):
-            item = dict(cached)
-            item["actionId"] = uuid.uuid4().hex + uuid.uuid4().hex[:8]
-            proposals.append(item)
+            decided[package["packageId"]] = dict(cached)
         else:
             missing.append(package)
+
     if missing:
-        good = {}      # packageId -> valid candidate
-        todo = list(missing)
-        for attempt in range(2):
-            if not todo:
-                break
-            # A retry needs time left in the 45s request limit.
-            if attempt == 1 and time.monotonic() - started > 20:
-                break
-            model_items = call_model(todo, policy_revision)
-            by_id = {p.get("packageId"): p for p in model_items if isinstance(p, dict)}
-            still_bad = []
-            for package in todo:
-                candidate = normalize(by_id.get(package.get("packageId")))
-                if valid(candidate, package):
-                    good[package["packageId"]] = candidate
-                else:
-                    still_bad.append(package)
-            todo = still_bad
+        # Pass 1: small chunks in parallel
+        chunks = [missing[i:i + CHUNK] for i in range(0, len(missing), CHUNK)]
+        t1 = max(8, deadline - time.monotonic() - 12)
+        with ThreadPoolExecutor(max_workers=len(chunks)) as pool:
+            for res in pool.map(lambda c: _decide_chunk(c, policy_revision, store, t1), chunks):
+                decided.update(res)
+        # Pass 2: retry whatever is still missing, if time remains
+        todo = [p for p in missing if p["packageId"] not in decided]
+        left = deadline - time.monotonic()
+        if todo and left > 8:
+            decided.update(_decide_chunk(todo, policy_revision, store, left - 2))
+        todo = [p for p in missing if p["packageId"] not in decided]
         if todo:
-            raise RuntimeError(
-                "Invalid AI proposal for packages: "
-                + ", ".join(str(p.get("packageId")) for p in todo)
-            )
-        new_by_id = {}
-        for package in missing:
-            stable = dict(good[package["packageId"]])
-            stable.pop("actionId", None)
-            store.put_cached_decision(key_for(package, policy_revision), stable)
-            item = dict(stable)
-            item["actionId"] = uuid.uuid4().hex + uuid.uuid4().hex[:8]
-            new_by_id[package["packageId"]] = item
-        proposals.extend(new_by_id[p["packageId"]] for p in missing)
-    # Restore original package order.
-    by_id = {p["packageId"]: p for p in proposals}
-    return [by_id[p["packageId"]] for p in packages]
+            raise RuntimeError("No valid decision for packages: "
+                               + ", ".join(str(p.get("packageId")) for p in todo))
+
+    proposals = []
+    for package in packages:
+        item = dict(decided[package["packageId"]])
+        item["actionId"] = uuid.uuid4().hex + uuid.uuid4().hex[:8]
+        proposals.append(item)
+    return proposals

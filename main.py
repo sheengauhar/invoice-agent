@@ -281,3 +281,16 @@ def cancel_task(task_id: str, authorization: str | None = Header(default=None),
 @app.get("/health")
 def health():
     return {"ok": True}
+
+
+@app.get("/debug/last")
+def debug_last(key: str = ""):
+    expected = os.getenv("DEBUG_KEY", "")
+    if not expected or key != expected:
+        raise HTTPException(status_code=404, detail="Not found")
+    path = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "last_invalid.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"note": "no invalid packages recorded yet"}

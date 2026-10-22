@@ -284,6 +284,34 @@ def _decide_chunk(chunk, policy_revision, store, timeout, hints=None):
     return out, bad
 
 
+def record_batch(db_path, packages, proposals):
+    """Keep the last few real batches (packages + our decisions) so they can be reviewed offline."""
+    try:
+        base = os.path.dirname(os.path.abspath(db_path))
+        path = os.path.join(base, "debug_batches.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, list):
+                data = []
+        except Exception:
+            data = []
+        sig = hashlib.sha256(",".join(str(p.get("packageId")) for p in packages).encode()).hexdigest()[:12]
+        by_id = {p["packageId"]: p for p in proposals}
+        items = []
+        for pk in packages:
+            d = by_id.get(pk.get("packageId"), {})
+            items.append({"package": pk,
+                          "decision": {k: d.get(k) for k in ("action", "facts", "evidenceRefs", "rationale")}})
+        data = [e for e in data if e.get("sig") != sig]
+        data.append({"sig": sig, "savedAt": time.time(), "count": len(items), "items": items})
+        data = data[-7:]
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception:
+        logging.error("record_batch failed", exc_info=True)
+
+
 def propose_batch(packages, policy_revision, db_path):
     started = time.monotonic()
     deadline = started + 40
@@ -335,4 +363,5 @@ def propose_batch(packages, policy_revision, db_path):
         item = dict(decided[package["packageId"]])
         item["actionId"] = uuid.uuid4().hex + uuid.uuid4().hex[:8]
         proposals.append(item)
+    record_batch(db_path, packages, proposals)
     return proposals

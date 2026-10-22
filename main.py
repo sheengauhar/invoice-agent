@@ -297,3 +297,15 @@ def debug_last(key: str = ""):
         except Exception:
             out[name] = None
     return out
+
+@app.get("/debug/all")
+def debug_all(key: str = ""):
+    expected = os.getenv("DEBUG_KEY", "")
+    if not expected or key != expected:
+        raise HTTPException(status_code=404, detail="Not found")
+    path = os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "debug_batches.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return []

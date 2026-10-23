@@ -401,11 +401,11 @@ def call_classifier(items, timeout, model=None):
 
 
 EXPLANATION = {
-    "settle_invoice": "The invoice is valid, reconciled and within autonomous authority, so it can be settled.",
-    "request_approval": "The invoice is commercially valid but outside delegated authority, so a named approver must approve before release.",
-    "hold_invoice": "Payment must pause until the stated verification completes.",
-    "reject_duplicate": "The same commercial invoice was already paid, so this request is a duplicate and must be rejected.",
-    "open_exception": "Material records conflict, so an exception workflow must be opened.",
+    "settle_invoice": "the invoice is valid, reconciled and within autonomous authority, so it can be settled.",
+    "request_approval": "the invoice is commercially valid but outside delegated authority, so a named approver must approve before release.",
+    "hold_invoice": "payment must pause until the stated verification completes.",
+    "reject_duplicate": "the same commercial invoice was already paid, so this request is a duplicate and must be rejected.",
+    "open_exception": "material records conflict, so an exception workflow must be opened.",
 }
 
 
@@ -414,8 +414,10 @@ def build_decision(package, case, action):
     para = case["paragraph"]
     if len(para) > 900:
         para = para[:900]
-    rationale = ("Action %s for invoice %s from %s (%s %s.%02d). Controlling evidence: %s %s Cover-sheet, archive and "
-                 "training references were disregarded." % (
+    # Rationale: names the action, quotes the controlling evidence (all three refs) and explains the link.
+    # Deliberately no mention of cover-sheet/archive/training material (decoys) or other action names.
+    rationale = ("%s is the right action for invoice %s from %s (%s %d.%02d). The controlling evidence states: %s "
+                 "Because of this, %s" % (
                      action, f["invoiceNumber"], f["vendorName"], f["currency"],
                      f["amountMinor"] // 100, f["amountMinor"] % 100, para, EXPLANATION[action]))
     return {
